@@ -11,6 +11,7 @@ import boto3
 from botocore.exceptions import ClientError
 from atproto import exceptions
 from moto import mock_aws
+import httpx
 
 from delivery import announcement_key, deliver, due_items, enqueue, fit
 
@@ -218,7 +219,6 @@ class DeliveryTests(unittest.TestCase):
     def test_scheduled_handler(self):
         bot, context = self.load_handler()
         import time
-        import feedparser
 
         self.entry.published_parsed = time.gmtime()
         response = SimpleNamespace(
@@ -232,9 +232,7 @@ class DeliveryTests(unittest.TestCase):
         with (
             patch.object(bot, "posts_table", self.table),
             patch.object(bot, "client", self.client),
-            patch.object(
-                feedparser, "parse", return_value=SimpleNamespace(entries=[self.entry])
-            ),
+            patch.object(bot, "read_entries", return_value=[self.entry]),
             patch.object(
                 bot.ai_client.messages, "create", return_value=response
             ) as model,
@@ -292,7 +290,7 @@ class DeliveryTests(unittest.TestCase):
                 with (
                     patch.object(bot, "posts_table", self.table),
                     patch.object(bot, "client", self.client),
-                    patch.object(feedparser, "parse", return_value=feed),
+                    patch.object(bot, "read_entries", return_value=feed.entries),
                     patch.object(bot, "cloudsplain", self.generate),
                     patch.object(bot.logger, "warning") as log,
                 ):
@@ -305,3 +303,21 @@ class DeliveryTests(unittest.TestCase):
                     row = self.table.get_item(Key={"guid": key})["Item"]
                     self.assertEqual(row["post_uri"], "at://post")
                     self.table.delete_item(Key={"guid": key})
+
+    def test_feed_network_failure_is_not_reported_as_success(self):
+        bot, context = self.load_handler()
+        enqueue(self.table, self.entry)
+        self.posts.create.return_value.uri = "at://pending-post"
+        with (
+            patch.object(bot, "posts_table", self.table),
+            patch.object(bot, "client", self.client),
+            patch.object(bot, "cloudsplain", self.generate),
+            patch.object(
+                bot, "read_entries", side_effect=httpx.ConnectError("DNS failed")
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                bot.lambda_handler({}, context)
+        self.assertEqual(due_items(self.table), [])
+        row = self.table.get_item(Key={"guid": self.key})["Item"]
+        self.assertEqual(row["post_uri"], "at://pending-post")
