@@ -2,11 +2,12 @@ from atproto import Client, exceptions
 from delivery import deliver, due_items, enqueue, fit
 from editorial import compose
 from queue_health import record_pending_age
+from rss_feed import read_entries
+import httpx
 import os
 import boto3
 from aws_lambda_powertools.utilities import parameters
 import time
-import feedparser
 from aws_lambda_powertools import Logger, Metrics
 from strip_tags import strip_tags
 from aws_lambda_powertools.metrics import MetricUnit
@@ -163,10 +164,16 @@ def lambda_handler(event, context):
 
     start_time = time.time()
     logger.info(f"Lambda started at {start_time} - Fetching RSS feed from {RSS_FEED_URL}")
-    feed = feedparser.parse(RSS_FEED_URL)
-    logger.info(f"RSS feed parsed - Found {len(feed.entries)} entries")
+    feed_failure = None
+    entries = []
+    try:
+        entries = read_entries(RSS_FEED_URL)
+    except (httpx.HTTPError, ValueError) as error:
+        feed_failure = error
+        logger.exception("RSS ingestion failed; attempting pending deliveries")
+    logger.info(f"RSS feed parsed - Found {len(entries)} entries")
 
-    for entry in feed.entries:
+    for entry in entries:
         required = ("published_parsed", "title", "link", "guid", "description")
         if not all(getattr(entry, field, None) for field in required):
             logger.warning("Ignoring RSS entry missing required announcement fields")
@@ -195,6 +202,11 @@ def lambda_handler(event, context):
         name="AnthropicRequests", unit=MetricUnit.Count, value=anthropic_counter
     )
     metrics.add_metric(name="ItemsProcessed", unit=MetricUnit.Count, value=items)
+
+    if feed_failure is not None:
+        raise RuntimeError(
+            "RSS ingestion failed after attempting pending deliveries"
+        ) from feed_failure
 
     # Alert if we're making too many API calls
     if anthropic_counter > 10:
