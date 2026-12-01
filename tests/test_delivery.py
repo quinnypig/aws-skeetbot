@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import boto3
+from botocore.exceptions import ClientError
 from atproto import exceptions
 from moto import mock_aws
 
@@ -86,6 +87,38 @@ class DeliveryTests(unittest.TestCase):
             self.table.get_item(Key={"guid": self.key})["Item"]["post_uri"], uri
         )
         self.generate.assert_called_once()
+
+    def test_pending_work_during_index_backfill(self):
+        enqueue(self.table, self.entry)
+        error = ClientError(
+            {
+                "Error": {
+                    "Code": "ValidationException",
+                    "Message": "Cannot read from backfilling global secondary index: PendingDelivery",
+                }
+            },
+            "Query",
+        )
+        with patch.object(self.table, "query", side_effect=error):
+            self.assertEqual(due_items(self.table), [self.key])
+            self.posts.create.return_value.uri = "at://finished"
+            self.assertTrue(deliver(self.table, self.client, self.key, self.generate))
+            self.assertEqual(due_items(self.table), [])
+        with patch.object(
+            self.table,
+            "query",
+            side_effect=ClientError(
+                {
+                    "Error": {
+                        "Code": "AccessDeniedException",
+                        "Message": "Access denied",
+                    }
+                },
+                "Query",
+            ),
+        ):
+            with self.assertRaises(ClientError):
+                due_items(self.table)
 
     def test_generation_failure_and_lease_takeover(self):
         enqueue(self.table, self.entry)

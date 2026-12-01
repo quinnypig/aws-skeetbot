@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import regex
 from atproto import client_utils, exceptions, models
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 
@@ -70,13 +70,35 @@ def enqueue(table, entry):
 
 def due_items(table):
     # The next poll picks up the next page once leased/finished keys leave this range.
-    response = table.query(
-        IndexName="PendingDelivery",
-        Limit=20,
-        KeyConditionExpression=Key("pending").eq("yes")
-        & Key("due").lte(int(time.time())),
-    )
-    return [item["guid"] for item in response["Items"]]
+    now = int(time.time())
+    try:
+        response = table.query(
+            IndexName="PendingDelivery",
+            Limit=20,
+            KeyConditionExpression=Key("pending").eq("yes") & Key("due").lte(now),
+        )
+        return [item["guid"] for item in response["Items"]]
+    except ClientError as error:
+        reason = error.response["Error"]
+        if (
+            reason["Code"] != "ValidationException"
+            or "backfilling global secondary index" not in reason["Message"]
+        ):
+            raise
+
+    # CloudFormation may finish the stack update before this index accepts reads.
+    keys = []
+    scan = {
+        "ProjectionExpression": "guid",
+        "FilterExpression": Attr("pending").eq("yes") & Attr("due").lte(now),
+    }
+    while len(keys) < 20:
+        page = table.scan(**scan)
+        keys.extend(item["guid"] for item in page["Items"])
+        if not page.get("LastEvaluatedKey"):
+            break
+        scan["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    return keys[:20]
 
 
 def publish(client, item, draft):
