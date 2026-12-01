@@ -1,6 +1,9 @@
 import importlib
+import io
+import json
 import os
 import unittest
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -21,7 +24,12 @@ class DeliveryTests(unittest.TestCase):
             KeySchema=[{"AttributeName": "guid", "KeyType": "HASH"}],
             AttributeDefinitions=[
                 {"AttributeName": k, "AttributeType": t}
-                for k, t in (("guid", "S"), ("pending", "S"), ("due", "N"))
+                for k, t in (
+                    ("guid", "S"),
+                    ("pending", "S"),
+                    ("due", "N"),
+                    ("created_at", "S"),
+                )
             ],
             GlobalSecondaryIndexes=[
                 {
@@ -31,7 +39,15 @@ class DeliveryTests(unittest.TestCase):
                         {"AttributeName": "due", "KeyType": "RANGE"},
                     ],
                     "Projection": {"ProjectionType": "KEYS_ONLY"},
-                }
+                },
+                {
+                    "IndexName": "PendingByCreation",
+                    "KeySchema": [
+                        {"AttributeName": "pending", "KeyType": "HASH"},
+                        {"AttributeName": "created_at", "KeyType": "RANGE"},
+                    ],
+                    "Projection": {"ProjectionType": "KEYS_ONLY"},
+                },
             ],
         )
         self.entry = SimpleNamespace(
@@ -180,6 +196,7 @@ class DeliveryTests(unittest.TestCase):
                     "AWS_DEFAULT_REGION": "us-west-2",
                     "PostsTableName": "posts",
                     "PostRecencyThreshold": "7000",
+                    "POWERTOOLS_SERVICE_NAME": "skeetbot",
                 },
             ),
             patch("atproto.Client.login"),
@@ -218,8 +235,21 @@ class DeliveryTests(unittest.TestCase):
                 bot.ai_client.messages, "create", return_value=response
             ) as model,
         ):
-            bot.lambda_handler({}, context)
-            bot.lambda_handler({}, context)
+            with redirect_stdout(io.StringIO()) as stdout:
+                bot.lambda_handler({}, context)
+                bot.lambda_handler({}, context)
+        observations = [
+            json.loads(line)
+            for line in stdout.getvalue().splitlines()
+            if '"_aws"' in line
+        ]
+        self.assertEqual(len(observations), 2)
+        for sample in observations:
+            emf = sample["_aws"]["CloudWatchMetrics"][0]
+            self.assertEqual(emf["Namespace"], "SkeetBotMetrics")
+            self.assertEqual(emf["Dimensions"], [["service"]])
+            self.assertEqual(sample["service"], "skeetbot")
+            self.assertEqual(sample["OldestPendingAge"], [0.0])
         self.assertEqual(model.call_count, 1)
         self.assertEqual(model.call_args.kwargs["model"], "claude-opus-5-5")
         self.posts.create.assert_called_once()

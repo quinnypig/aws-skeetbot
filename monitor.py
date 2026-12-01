@@ -91,11 +91,12 @@ def check_custom_metrics():
     table.add_column("Total", style="green")
     table.add_column("Status", style="yellow")
     
-    namespace = 'skeetbot'
+    namespace = 'SkeetBotMetrics'
+    dimensions = [{'Name': 'service', 'Value': 'skeetbot'}]
     alerts = []
     
     for metric, display_name in metrics_to_check:
-        datapoints = get_recent_metrics(namespace, metric)
+        datapoints = get_recent_metrics(namespace, metric, dimensions)
         
         if datapoints:
             total = sum(dp['Sum'] for dp in datapoints)
@@ -114,7 +115,14 @@ def check_custom_metrics():
             
             table.add_row(display_name, f"{total:.0f}", status)
         else:
-            table.add_row(display_name, "0", "✅ OK")
+            table.add_row(display_name, "—", "No samples")
+
+    ages = get_recent_metrics(namespace, 'OldestPendingAge', dimensions)
+    if ages:
+        latest = max(ages, key=lambda point: point['Timestamp'])
+        table.add_row("Oldest pending (latest 5-min maximum)", f"{latest['Maximum']:.0f}s", "")
+    else:
+        table.add_row("Oldest pending", "—", "No samples")
     
     console.print(table)
     

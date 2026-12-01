@@ -6,6 +6,32 @@ Globals:
     Tags:
       project: "skeetbot shitposting"
 Resources:
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AWS::StackName}-switchboard
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlarmTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-*
+          - Effect: Allow
+            Principal: { AWS: 'arn:aws:iam::607466170983:root' }
+            Action: sns:Subscribe
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals:
+                sns:Protocol: lambda
+                sns:Endpoint: arn:aws:lambda:us-east-1:607466170983:function:switchboard-relay
   AwsWhatsNew:
     Type: AWS::Serverless::Function
     Properties:
@@ -51,7 +77,17 @@ Resources:
           AttributeType: S
         - AttributeName: due
           AttributeType: N
+        - AttributeName: created_at
+          AttributeType: S
       GlobalSecondaryIndexes:
+        - IndexName: PendingByCreation
+          KeySchema:
+            - AttributeName: pending
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
         - IndexName: PendingDelivery
           KeySchema:
             - AttributeName: pending
@@ -72,9 +108,14 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub ${AWS::StackName}-HighAnthropicUsage
-      AlarmDescription: Alerts when Lambda makes more than 10 Anthropic API calls
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+      AlarmDescription: More than ten Anthropic requests in five minutes. Check the feed backlog and delivery retries.
       MetricName: AnthropicRequests
-      Namespace: !Sub ${AWS::StackName}
+      Namespace: SkeetBotMetrics
+      Dimensions:
+        - Name: service
+          Value: skeetbot
       Statistic: Sum
       Period: 300  # 5 minutes
       EvaluationPeriods: 1
@@ -86,9 +127,14 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub ${AWS::StackName}-FailedPosts
-      AlarmDescription: Alerts when posts fail after max retries
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+      AlarmDescription: A delivery attempt failed. Inspect the Lambda logs for the announcement key and failure.
       MetricName: FailedPosts
-      Namespace: !Sub ${AWS::StackName}
+      Namespace: SkeetBotMetrics
+      Dimensions:
+        - Name: service
+          Value: skeetbot
       Statistic: Sum
       Period: 300  # 5 minutes
       EvaluationPeriods: 1
@@ -96,10 +142,31 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
 
+  OldestPendingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-OldestPendingDelivery
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+      AlarmDescription: A delivery is at least 15 minutes old, or the poller stopped reporting queue age. Check scheduled invocations and the PendingByCreation index.
+      MetricName: OldestPendingAge
+      Namespace: SkeetBotMetrics
+      Dimensions:
+        - Name: service
+          Value: skeetbot
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 900
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: breaching
+
   LambdaErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub ${AWS::StackName}-LambdaErrors
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
       AlarmDescription: Alerts on Lambda function errors
       MetricName: Errors
       Namespace: AWS/Lambda
@@ -117,6 +184,8 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub ${AWS::StackName}-LambdaDuration
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
       AlarmDescription: Alerts when Lambda runs longer than 30 seconds
       MetricName: Duration
       Namespace: AWS/Lambda

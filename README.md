@@ -72,6 +72,10 @@ sam deploy
 
 ## Delivery and dependency updates
 
+Skeetbot summarizes what changed for an AWS operator, including eligibility, preview status and pricing conditions when they matter. The offline replay in `scripts/replay_editorial.py` compares candidate drafts against archived Bluesky posts with shuffled A/B assignments. Its `prepare` and `draft` subcommands take saved feeds and never publish.
+
+The scheduled poll emits `OldestPendingAge` in seconds using the enqueue time of the oldest pending announcement, including work waiting for a retry. A zero means the queue was observed empty. The CloudWatch alarm watches for a 15-minute backlog across two five-minute periods and treats missing measurements as a failure. Alarm and recovery notifications go to Switchboard.
+
 Each announcement URL gets a DynamoDB row with its own Bluesky record key. Pending rows stay in the delivery index until Bluesky confirms publication. An interrupted worker can resume the saved draft after its lease expires, even after the announcement leaves the feed. Successful rows record the AT URI.
 
 For the first upgrade from the GUID-only table, run `python -m scripts.backfill_delivery TABLE --apply` from the project root with the Lambda dependencies installed and AWS credentials for that table. Without `--apply` the command counts eligible URLs. Repeating it preserves existing rows.

@@ -1,5 +1,7 @@
 from atproto import Client, exceptions
-from delivery import deliver, due_items, enqueue
+from delivery import deliver, due_items, enqueue, fit
+from editorial import compose
+from queue_health import record_pending_age
 import os
 import boto3
 from aws_lambda_powertools.utilities import parameters
@@ -64,36 +66,11 @@ if cloudsplain_it:
         api_key=ANTHROPIC_API_KEY,
     )
 
-    # AWS is bad at explaining itself so we'll tag in AI to help.
-    # We're using Anthropic directly intead of Bedrock because I
-    # don't believe in rewarding bad behavior.
-    def cloudsplain(text, trim: int):
+    def cloudsplain(title, text, limit):
         global anthropic_counter
         if anthropic_counter is not None:
             anthropic_counter += 1
-        logger.info(f"Calling Anthropic API (count: {anthropic_counter}) with trim={trim}, text_length={len(text)}")
-        message = ai_client.messages.create(
-            model="claude-opus-5-5",
-            max_tokens=1000,
-            output_config={"effort": "low"},
-            system="Do not announce what you are doing, simply do it. DO NOT LABEL IT AS A CLAUDE SUMMARY. If the supplied prompt is empty or contains garbage, return an empty set instead of a refusal.",
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": f"Summarize this text in {trim} characters or less:  \n {text}",
-                        }
-                    ],
-                }
-            ],
-        )
-        reply = "".join(block.text for block in message.content if block.type == "text").strip()
-        if not reply or message.stop_reason == "max_tokens":
-            raise ValueError("Anthropic returned no complete summary")
-        logger.info(f"Claude summarizing to {trim}: {reply}")
-        return reply
+        return compose(ai_client, title, text, limit)
 
 
 # Circuit breaker: Track consecutive failures
@@ -172,7 +149,8 @@ def reset_failure_count():
 def lambda_handler(event, context):
     global anthropic_counter, items
 
-    # Check circuit breaker first
+    # A paused worker must still report aging deliveries.
+    record_pending_age(posts_table, metrics, logger)
     if check_circuit_breaker():
         metrics.add_metric(
             name="CircuitBreakerOpen", unit=MetricUnit.Count, value=1
@@ -192,7 +170,9 @@ def lambda_handler(event, context):
         if within(entry.published_parsed, minutes=recency_threshold):
             enqueue(posts_table, entry)
 
-    generate = cloudsplain if cloudsplain_it else lambda text, limit: strip_tags(text)
+    generate = cloudsplain if cloudsplain_it else lambda title, text, limit: fit(
+        strip_tags(text), limit, 2998 - len(title.encode())
+    )
     for key in due_items(posts_table):
         if context.get_remaining_time_in_millis() < 20000:
             break

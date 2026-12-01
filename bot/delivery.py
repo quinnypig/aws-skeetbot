@@ -3,7 +3,7 @@
 import hashlib
 import secrets
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 import regex
@@ -59,7 +59,7 @@ def enqueue(table, entry):
             due=0,
             description=entry.description[:40000],
             rkey=new_record_key(),
-            created_at=datetime.now(timezone.utc).isoformat(),
+            created_at=datetime.now(UTC).isoformat(),
         )
     try:
         table.put_item(Item=item, ConditionExpression="attribute_not_exists(guid)")
@@ -149,13 +149,13 @@ def deliver(table, client, key, generate):
         draft = item.get("draft")
         if draft is None:
             limit = 298 - len(regex.findall(r"\X", item["title"]))
-            draft = fit(
-                generate(item["description"], limit),
-                limit,
-                2998 - len(item["title"].encode()),
-            )
-            if not draft:
-                raise ValueError("Empty draft")
+            draft = generate(item["title"], item["description"], limit)
+            if (
+                not isinstance(draft, str)
+                or not draft.strip()
+                or draft != fit(draft, limit, 2998 - len(item["title"].encode()))
+            ):
+                raise ValueError("Draft empty or exceeds the Bluesky budget")
             table.update_item(
                 **key_args,
                 ConditionExpression="claim_token = :token",
