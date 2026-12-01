@@ -17,14 +17,16 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          - Effect: Allow
+          - Sid: PublishBotAlarmTransitions
+            Effect: Allow
             Principal: { Service: cloudwatch.amazonaws.com }
             Action: sns:Publish
             Resource: !Ref AlarmTopic
             Condition:
               ArnLike:
                 aws:SourceArn: !Sub arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-*
-          - Effect: Allow
+          - Sid: SubscribeSwitchboardRelay
+            Effect: Allow
             Principal: { AWS: 'arn:aws:iam::607466170983:root' }
             Action: sns:Subscribe
             Resource: !Ref AlarmTopic
