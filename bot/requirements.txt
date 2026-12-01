@@ -2,7 +2,7 @@
 #    uv pip compile --python-version=3.14 --output-file=bot/requirements.txt bot/requirements.in
 annotated-types==0.8.0
     # via pydantic
-anthropic==2.15.0
+anthropic==2.16.0
     # via -r bot/requirements.in
 anyio==4.16.0
     # via
