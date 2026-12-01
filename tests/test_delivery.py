@@ -1,0 +1,192 @@
+import importlib
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import boto3
+from atproto import exceptions
+from moto import mock_aws
+
+from delivery import announcement_key, deliver, due_items, enqueue, fit
+
+
+@mock_aws
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.table = boto3.resource("dynamodb", region_name="us-west-2").create_table(
+            TableName="posts",
+            BillingMode="PAY_PER_REQUEST",
+            KeySchema=[{"AttributeName": "guid", "KeyType": "HASH"}],
+            AttributeDefinitions=[
+                {"AttributeName": k, "AttributeType": t}
+                for k, t in (("guid", "S"), ("pending", "S"), ("due", "N"))
+            ],
+            GlobalSecondaryIndexes=[
+                {
+                    "IndexName": "PendingDelivery",
+                    "KeySchema": [
+                        {"AttributeName": "pending", "KeyType": "HASH"},
+                        {"AttributeName": "due", "KeyType": "RANGE"},
+                    ],
+                    "Projection": {"ProjectionType": "KEYS_ONLY"},
+                }
+            ],
+        )
+        self.entry = SimpleNamespace(
+            title="Résumé",
+            link="https://aws.amazon.com/news/test/",
+            guid="feed-guid",
+            description="An announcement",
+        )
+        self.key = announcement_key(self.entry.link)
+        self.client = Mock()
+        self.client.me.did = "did:plc:test"
+        self.posts = self.client.app.bsky.feed.post
+        self.generate = Mock(return_value="Short summary.")
+
+    def expire_lease(self):
+        self.table.update_item(
+            Key={"guid": self.key},
+            UpdateExpression="SET #due = :now",
+            ExpressionAttributeNames={"#due": "due"},
+            ExpressionAttributeValues={":now": 0},
+        )
+
+    def test_recovers_after_publish_without_feed_entry(self):
+        enqueue(self.table, self.entry)
+        self.entry.guid = "second-feed-guid"
+        self.entry.link = self.entry.link.rstrip("/")
+        enqueue(self.table, self.entry)
+        self.assertEqual(due_items(self.table), [self.key])
+        self.posts.create.side_effect = [
+            TimeoutError("lost response"),
+            exceptions.BadRequestError(),
+        ]
+        with self.assertRaises(TimeoutError):
+            deliver(self.table, self.client, self.key, self.generate)
+        repo, record = self.posts.create.call_args.args
+        rkey = self.posts.create.call_args.kwargs["rkey"]
+        self.assertRegex(
+            rkey, r"^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$"
+        )
+        uri = f"at://{repo}/app.bsky.feed.post/{rkey}"
+        self.posts.get.return_value = SimpleNamespace(uri=uri, value=record)
+        self.expire_lease()
+        self.assertTrue(
+            deliver(self.table, self.client, due_items(self.table)[0], self.generate)
+        )
+        self.assertEqual(due_items(self.table), [])
+        self.assertFalse(deliver(self.table, self.client, self.key, self.generate))
+        self.assertEqual(
+            self.posts.create.call_args_list[0], self.posts.create.call_args_list[1]
+        )
+        self.posts.get.assert_called_once_with(repo, rkey)
+        self.assertEqual(
+            self.table.get_item(Key={"guid": self.key})["Item"]["post_uri"], uri
+        )
+        self.generate.assert_called_once()
+
+    def test_generation_failure_and_lease_takeover(self):
+        enqueue(self.table, self.entry)
+        with self.assertRaises(ValueError):
+            deliver(
+                self.table,
+                self.client,
+                self.key,
+                Mock(side_effect=ValueError("model unavailable")),
+            )
+        self.expire_lease()
+
+        def overlapping_generation(*_):
+            self.expire_lease()
+            self.posts.create.return_value.uri = "at://winner"
+            self.assertTrue(deliver(self.table, self.client, self.key, self.generate))
+            return "Late draft"
+
+        self.assertFalse(
+            deliver(self.table, self.client, self.key, overlapping_generation)
+        )
+        self.posts.create.assert_called_once()
+        self.assertEqual(
+            self.posts.create.call_args.args[1].text, "Résumé\n\nShort summary."
+        )
+
+    def test_backfill_is_idempotent_and_preserves_pending_work(self):
+        from scripts.backfill_delivery import backfill
+
+        self.table.put_item(Item={"guid": "old-guid", "link": self.entry.link})
+        self.table.put_item(Item={"guid": "failed", "link": "FAILED_POST"})
+        # Exercise the low-level client used by the production migration.
+        client = boto3.client("dynamodb", region_name="us-west-2")
+        self.assertEqual(backfill(client, "posts", False), (1, 0))
+        self.assertEqual(backfill(client, "posts", True), (1, 1))
+        self.assertEqual(backfill(client, "posts", True), (1, 0))
+        self.entry.guid = "reissued-guid"
+        enqueue(self.table, self.entry)
+        self.assertEqual(due_items(self.table), [])
+        self.entry.link += "second"
+        enqueue(self.table, self.entry)
+        self.table.put_item(Item={"guid": "other-old-guid", "link": self.entry.link})
+        self.assertEqual(backfill(client, "posts", True), (2, 0))
+        self.assertEqual(due_items(self.table), [announcement_key(self.entry.link)])
+
+    def test_existing_records_and_text_limits(self):
+        self.table.put_item(Item={"guid": self.entry.guid, "link": self.entry.link})
+        enqueue(self.table, self.entry)
+        self.assertEqual(due_items(self.table), [])
+        self.assertEqual(fit("😀" * 4, 3), "😀😀…")
+        self.assertEqual(fit("👨‍👩‍👧‍👧" * 2, 2), "👨‍👩‍👧‍👧" * 2)
+        self.assertLessEqual(len(fit("👨‍👩‍👧‍👧" * 300, 300, 200).encode()), 200)
+
+    def test_scheduled_handler(self):
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "AWS_DEFAULT_REGION": "us-west-2",
+                    "PostsTableName": "posts",
+                    "PostRecencyThreshold": "7000",
+                },
+            ),
+            patch("atproto.Client.login"),
+            patch(
+                "aws_lambda_powertools.utilities.parameters.SSMProvider.get",
+                return_value="test",
+            ),
+        ):
+            bot = importlib.import_module("skeetbot")
+        import time
+        import feedparser
+
+        self.entry.published_parsed = time.gmtime()
+        response = SimpleNamespace(
+            content=[
+                SimpleNamespace(type="thinking"),
+                SimpleNamespace(type="text", text="Working draft."),
+            ],
+            stop_reason="end_turn",
+        )
+        self.posts.create.return_value.uri = "at://post"
+        context = SimpleNamespace(
+            function_name="test",
+            memory_limit_in_mb=624,
+            invoked_function_arn="test",
+            aws_request_id="test",
+            get_remaining_time_in_millis=lambda: 200000,
+        )
+        with (
+            patch.object(bot, "posts_table", self.table),
+            patch.object(bot, "client", self.client),
+            patch.object(
+                feedparser, "parse", return_value=SimpleNamespace(entries=[self.entry])
+            ),
+            patch.object(
+                bot.ai_client.messages, "create", return_value=response
+            ) as model,
+        ):
+            bot.lambda_handler({}, context)
+            bot.lambda_handler({}, context)
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(model.call_args.kwargs["model"], "claude-opus-5-5")
+        self.posts.create.assert_called_once()

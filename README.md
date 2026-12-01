@@ -6,7 +6,7 @@ A serverless bot that automatically posts AWS service updates from the "What's N
 
 - 🤖 Automatic monitoring of AWS What's New RSS feed
 - 🚀 Real-time posting to BlueSky
-- 🧠 Optional AI-powered post summarization using Anthropic
+- 🧠 Plain-language summaries using Claude Opus 5.5
 - ⚡ Serverless architecture using AWS Lambda
 - 🔄 Scheduled execution via EventBridge
 
@@ -23,7 +23,7 @@ The solution uses several AWS services:
 - AWS Account with administrative access
 - [SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-install.html) installed
 - BlueSky account and credentials
-- (Optional) Anthropic API key for AI summarization
+- Anthropic API key for Claude Opus 5.5
 
 ## Configuration
 
@@ -32,9 +32,9 @@ The solution uses several AWS services:
 Set up the following parameters in AWS Systems Manager Parameter Store:
 
 ```sh
-/aws-skeetbot/bluesky-identifier # Your BlueSky account identifier 
-/aws-skeetbot/bluesky-password # Your BlueSky password/app password
-(Optional) /aws-skeetbot/ANTHROPIC_API_KEY # Your Anthropic key if you want it to summarize for you
+/skeetbot/SKEETBOT_USERNAME
+/skeetbot/SKEETBOT_PASSWORD
+/skeetbot/ANTHROPIC_API_KEY
 ```
 
 ## Setup
@@ -53,14 +53,14 @@ brew install aws-sam-cli   # For macOS
 Clone this repository:
 
 ```sh
-git clone https://github.com/yourusername/aws-skeetbot.git
+git clone https://github.com/quinnypig/aws-skeetbot.git
 cd aws-skeetbot
 ```
 
 Build and deploy using SAM:
 
 ```sh
-sam build
+sam build --use-container
 sam deploy
 ```
 
@@ -69,6 +69,20 @@ sam deploy
 * Checks the AWS What's New RSS feed for new entries
 * Posts new updates to BlueSky using the configured credentials
 * Uses AWS Lambda for serverless execution
+
+## Delivery and dependency updates
+
+Each announcement URL gets a DynamoDB row with its own Bluesky record key. Pending rows stay in the delivery index until Bluesky confirms publication. An interrupted worker can resume the saved draft after its lease expires, even after the announcement leaves the feed. Successful rows record the AT URI.
+
+For the first upgrade from the GUID-only table, run `python -m scripts.backfill_delivery TABLE --apply` from the project root with the Lambda dependencies installed and AWS credentials for that table. Without `--apply` the command counts eligible URLs. Repeating it preserves existing rows.
+
+Renovate updates `bot/requirements.in` and regenerates `bot/requirements.txt` with uv. Run the workflow's tests locally with:
+
+```sh
+PYTHONPATH=bot uv run --no-project --python 3.14 --with-requirements bot/requirements.txt --with 'moto[dynamodb]' -- python -m unittest discover -s tests
+```
+
+The delivery model in `tests/model` covers two workers, lease takeover, and a lost reply. Run `everystate -config tests/model/Delivery.cfg tests/model/Delivery.tla`. Setting `Stable = FALSE` demonstrates the duplicate record created by the legacy send path.
 
 ## Troubleshooting
 * Check CloudWatch Logs for execution details

@@ -1,0 +1,14 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - name: Exercise the Lambda and its delivery queue
+        env:
+          PYTHONPATH: bot
+        run: uv run --no-project --python 3.14 --with-requirements bot/requirements.txt --with 'moto[dynamodb]' -- python -m unittest discover -s tests
