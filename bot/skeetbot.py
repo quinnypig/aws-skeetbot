@@ -167,6 +167,10 @@ def lambda_handler(event, context):
     logger.info(f"RSS feed parsed - Found {len(feed.entries)} entries")
 
     for entry in feed.entries:
+        required = ("published_parsed", "title", "link", "guid", "description")
+        if not all(getattr(entry, field, None) for field in required):
+            logger.warning("Ignoring RSS entry missing required announcement fields")
+            continue
         if within(entry.published_parsed, minutes=recency_threshold):
             enqueue(posts_table, entry)
 

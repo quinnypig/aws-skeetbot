@@ -188,7 +188,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(fit("👨‍👩‍👧‍👧" * 2, 2), "👨‍👩‍👧‍👧" * 2)
         self.assertLessEqual(len(fit("👨‍👩‍👧‍👧" * 300, 300, 200).encode()), 200)
 
-    def test_scheduled_handler(self):
+    def load_handler(self):
         with (
             patch.dict(
                 os.environ,
@@ -206,6 +206,17 @@ class DeliveryTests(unittest.TestCase):
             ),
         ):
             bot = importlib.import_module("skeetbot")
+        context = SimpleNamespace(
+            function_name="test",
+            memory_limit_in_mb=624,
+            invoked_function_arn="test",
+            aws_request_id="test",
+            get_remaining_time_in_millis=lambda: 200000,
+        )
+        return bot, context
+
+    def test_scheduled_handler(self):
+        bot, context = self.load_handler()
         import time
         import feedparser
 
@@ -218,13 +229,6 @@ class DeliveryTests(unittest.TestCase):
             stop_reason="end_turn",
         )
         self.posts.create.return_value.uri = "at://post"
-        context = SimpleNamespace(
-            function_name="test",
-            memory_limit_in_mb=624,
-            invoked_function_arn="test",
-            aws_request_id="test",
-            get_remaining_time_in_millis=lambda: 200000,
-        )
         with (
             patch.object(bot, "posts_table", self.table),
             patch.object(bot, "client", self.client),
@@ -253,3 +257,51 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(model.call_count, 1)
         self.assertEqual(model.call_args.kwargs["model"], "claude-opus-5-5")
         self.posts.create.assert_called_once()
+
+    def test_malformed_feed_entry_does_not_block_pending_or_valid_entries(self):
+        import time
+        from email.utils import formatdate
+
+        import feedparser
+
+        bot, context = self.load_handler()
+        fields = {
+            "title": "New launch",
+            "link": "https://aws.amazon.com/news/new/",
+            "guid": "new-guid",
+            "description": "New announcement",
+            "pubDate": formatdate(time.time(), usegmt=True),
+        }
+        for missing in ("title", "description", "pubDate"):
+            with self.subTest(missing=missing):
+                fields["link"] = f"https://aws.amazon.com/news/new/{missing}/"
+                fields["guid"] = f"new-guid-{missing}"
+                malformed = "".join(
+                    f"<{tag}>{value}</{tag}>"
+                    for tag, value in fields.items()
+                    if tag != missing
+                )
+                valid = "".join(
+                    f"<{tag}>{value}</{tag}>" for tag, value in fields.items()
+                )
+                feed = feedparser.parse(
+                    f"<rss version='2.0'><channel><title>AWS</title>"
+                    f"<item>{malformed}</item><item>{valid}</item></channel></rss>"
+                )
+                enqueue(self.table, self.entry)
+                with (
+                    patch.object(bot, "posts_table", self.table),
+                    patch.object(bot, "client", self.client),
+                    patch.object(feedparser, "parse", return_value=feed),
+                    patch.object(bot, "cloudsplain", self.generate),
+                    patch.object(bot.logger, "warning") as log,
+                ):
+                    self.posts.create.return_value.uri = "at://post"
+                    bot.lambda_handler({}, context)
+                log.assert_called_once()
+                self.assertEqual(due_items(self.table), [])
+                new_key = announcement_key(fields["link"])
+                for key in (self.key, new_key):
+                    row = self.table.get_item(Key={"guid": key})["Item"]
+                    self.assertEqual(row["post_uri"], "at://post")
+                    self.table.delete_item(Key={"guid": key})
