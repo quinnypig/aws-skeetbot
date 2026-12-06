@@ -3,5 +3,5 @@ atproto==0.0.75
 aws-lambda-powertools==3.41.0
 boto3==1.44.16
 feedparser==6.0.14
-regex==2026.12.2
+regex==2026.12.6
 strip-tags==0.6
