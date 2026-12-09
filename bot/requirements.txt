@@ -81,7 +81,7 @@ pydantic-core==2.50.5
     # via pydantic
 python-dateutil==2.9.0.post0
     # via botocore
-regex==2026.12.6
+regex==2026.12.8
     # via -r bot/requirements.in
 s3transfer==0.19.3
     # via boto3
