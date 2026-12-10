@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import boto3
 from botocore.exceptions import ClientError
 from atproto import exceptions
+from atproto_client.request import Response
 from moto import mock_aws
 
 from delivery import announcement_key, deliver, due_items, enqueue, fit
@@ -160,6 +161,65 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(
             self.posts.create.call_args.args[1].text, "Résumé\n\nShort summary."
         )
+
+    def test_rate_limit_reset_keeps_delivery_pending_until_server_allows_retry(self):
+        now = 2_000_000_000
+        reset = now + 3600
+        failure = exceptions.RateLimitExceededError(
+            Response(False, 429, None, {"ratelimit-reset": str(reset)})
+        )
+        self.assertIsNone(failure.retry_after)
+        self.assertEqual(failure.reset_at.timestamp(), reset)
+        enqueue(self.table, self.entry)
+        self.posts.create.side_effect = failure
+        with patch("delivery.time.time", return_value=now):
+            with self.assertRaises(exceptions.RateLimitExceededError):
+                deliver(self.table, self.client, self.key, self.generate)
+        row = self.table.get_item(Key={"guid": self.key})["Item"]
+        self.assertGreater(row["due"], reset)
+        self.assertEqual(row["pending"], "yes")
+        self.assertNotIn("claim_token", row)
+        with patch("delivery.time.time", return_value=reset - 1):
+            self.assertEqual(due_items(self.table), [])
+        self.posts.create.side_effect = None
+        self.posts.create.return_value.uri = "at://recovered"
+        with patch("delivery.time.time", return_value=int(row["due"])):
+            self.assertEqual(due_items(self.table), [self.key])
+            self.assertTrue(deliver(self.table, self.client, self.key, self.generate))
+        self.generate.assert_called_once()
+        self.assertEqual(
+            self.posts.create.call_args_list[0], self.posts.create.call_args_list[1]
+        )
+
+    def test_rate_limit_headers_preserve_backoff_and_explicit_retry_after(self):
+        now = 2_000_000_000.75
+        cases = (
+            ({"retry-after": "3600.5"}, 1, 2_000_003_602),
+            ({"retry-after": "30", "ratelimit-reset": "2000003600"}, 1, 2_000_000_240),
+            ({"retry-after": "invalid", "ratelimit-reset": "2000003600"}, 1, 2_000_003_601),
+            ({"ratelimit-reset": "1999999999"}, 1, 2_000_000_240),
+            ({"ratelimit-reset": "invalid"}, 1, 2_000_000_240),
+            ({}, 1, 2_000_000_240),
+            ({"ratelimit-reset": "2000003600"}, 7, 2_000_015_360),
+        )
+        for headers, attempt, expected in cases:
+            with self.subTest(headers=headers, attempt=attempt):
+                enqueue(self.table, self.entry)
+                self.table.update_item(
+                    Key={"guid": self.key},
+                    UpdateExpression="SET attempts = :attempts",
+                    ExpressionAttributeValues={":attempts": attempt - 1},
+                )
+                failure = exceptions.RateLimitExceededError(
+                    Response(False, 429, None, headers)
+                )
+                self.posts.create.side_effect = failure
+                with patch("delivery.time.time", return_value=now):
+                    with self.assertRaises(exceptions.RateLimitExceededError):
+                        deliver(self.table, self.client, self.key, self.generate)
+                row = self.table.get_item(Key={"guid": self.key})["Item"]
+                self.assertEqual(row["due"], expected)
+                self.table.delete_item(Key={"guid": self.key})
 
     def test_backfill_is_idempotent_and_preserves_pending_work(self):
         from scripts.backfill_delivery import backfill
