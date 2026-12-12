@@ -1,6 +1,52 @@
 AWSTemplateFormatVersion : '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 
+Parameters:
+  UsernameParameter:
+    Type: String
+    Default: /skeetbot/SKEETBOT_USERNAME
+    AllowedPattern: '/[a-zA-Z0-9_./-]+'
+  PasswordParameter:
+    Type: String
+    Default: /skeetbot/SKEETBOT_PASSWORD
+    AllowedPattern: '/[a-zA-Z0-9_./-]+'
+  AnthropicKeyParameter:
+    Type: String
+    Default: /skeetbot/ANTHROPIC_API_KEY
+    AllowedPattern: '/[a-zA-Z0-9_./-]+'
+  OtlpEndpoint:
+    Type: String
+    Description: Optional OTLP/HTTP base URL. Leave empty to disable trace export.
+    Default: ''
+    AllowedPattern: '(|https://[^ @?#]+)'
+  OtlpHeadersParameter:
+    Type: String
+    Description: Optional SSM String path containing OTLP headers for the configured endpoint.
+    Default: ''
+    AllowedPattern: '(|/[a-zA-Z0-9_./-]+)'
+  ServiceVersion:
+    Type: String
+    Description: Deployed release or commit SHA, required for tracing.
+    Default: ''
+  TelemetryScope:
+    Type: String
+    Description: Routing scope for the configured collector.
+    Default: ''
+
+Rules:
+  TraceMetadata:
+    RuleCondition: !Not [!Equals [!Ref OtlpEndpoint, '']]
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref ServiceVersion, '']]
+          - !Not [!Equals [!Ref TelemetryScope, '']]
+        AssertDescription: Set ServiceVersion and TelemetryScope when exporting traces.
+
+Conditions:
+  UseTraceHeaders: !And
+    - !Not [!Equals [!Ref OtlpEndpoint, '']]
+    - !Not [!Equals [!Ref OtlpHeadersParameter, '']]
+
 Globals:
   Function:
     Tags:
@@ -44,6 +90,17 @@ Resources:
       MemorySize: 624
       Environment:
         Variables:
+          SKEETBOT_USERNAME_PARAM: !Ref UsernameParameter
+          SKEETBOT_PASSWORD_PARAM: !Ref PasswordParameter
+          ANTHROPIC_API_KEY_PARAM: !Ref AnthropicKeyParameter
+          SERVICE_VERSION: !Ref ServiceVersion
+          DEPLOYMENT_ENVIRONMENT: production
+          TELEMETRY_SCOPE: !Ref TelemetryScope
+          OTEL_EXPORTER_OTLP_ENDPOINT: !Ref OtlpEndpoint
+          OTEL_EXPORTER_OTLP_HEADERS: !If
+            - UseTraceHeaders
+            - !Sub '{{resolve:ssm:${OtlpHeadersParameter}}}'
+            - !Ref AWS::NoValue
           PostsTableName: !Ref AwsNewsRecentPostsTable
           PostRecencyThreshold: "7000"
           POWERTOOLS_SERVICE_NAME: skeetbot
@@ -59,15 +116,12 @@ Resources:
         - DynamoDBCrudPolicy:
             TableName: !Ref AwsNewsRecentPostsTable
         - Statement:
-          -
-            Effect: "Allow"
-            Action:
-              - ssm:GetParameters
-              - ssm:GetParameter
-              - ssm:GetParametersByPath
+          - Effect: Allow
+            Action: ssm:GetParameter
             Resource:
-              - '*'
-              - 'arn:aws:ssm:::parameter/skeetbot/*'
+              - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${UsernameParameter}
+              - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PasswordParameter}
+              - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AnthropicKeyParameter}
   AwsNewsRecentPostsTable:
     Type: AWS::DynamoDB::Table
     Properties:

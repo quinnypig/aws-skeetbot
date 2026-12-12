@@ -1,207 +1,191 @@
-from atproto import Client, exceptions
-from delivery import deliver, due_items, enqueue, fit
-from editorial import compose
-from queue_health import record_pending_age
+"""Scheduled AWS What's New ingestion and Bluesky delivery."""
+
 import os
-import boto3
-from aws_lambda_powertools.utilities import parameters
 import time
-import feedparser
+from functools import cache
+
+import anthropic
+import boto3
+from atproto import Client, exceptions
+from atproto_client.request import Request
 from aws_lambda_powertools import Logger, Metrics
-from strip_tags import strip_tags
 from aws_lambda_powertools.metrics import MetricUnit
+from aws_lambda_powertools.utilities import parameters
+from strip_tags import strip_tags
+
+from delivery import deliver, due_items, fit
+from editorial import compose
+from feed_source import DEFAULT_URL, FeedError, FeedPoller
+from queue_health import record_pending_age
+from telemetry import delivery_span
+
+logger = Logger(service="skeetbot")
+metrics = Metrics(namespace="SkeetBotMetrics", service="skeetbot")
+poller = FeedPoller()
+CIRCUIT_BREAKER_TABLE = os.getenv("CircuitBreakerTableName")
 
 
-# Function to fetch environment variables with default values
-def get_env_var(name, default):
-    return os.environ.get(name, default)
+@cache
+def table(name):
+    return boto3.resource("dynamodb").Table(name)
 
 
-# disable this if you don't want to enable degenerative AI summarization
-cloudsplain_it = True
+@cache
+def ssm():
+    return parameters.SSMProvider()
 
 
-# This should be all the stuff you need to change if you want to customize this any
-USERNAME_PARAM = os.environ.get(
-    "SKEETBOT_USERNAME_PARAM", "/skeetbot/SKEETBOT_USERNAME"
-)
-PASSWORD_PARAM = os.environ.get(
-    "SKEETBOT_PASSWORD_PARAM", "/skeetbot/SKEETBOT_PASSWORD"
-)
-ANTHROPIC_API_KEY_PARAM = os.environ.get(
-    "ANTHROPIC_API_KEY_PARAM", "/skeetbot/ANTHROPIC_API_KEY"
-)
-
-RSS_FEED_URL = get_env_var("RSS_FEED_URL", "https://aws.amazon.com/new/feed/")
-REGION = "us-west-2"
-
-# Setting these up here so that they're only loaded once per function instantiation
-ssm_provider = parameters.SSMProvider()
-USERNAME = ssm_provider.get(USERNAME_PARAM, decrypt=True)
-APP_PASSWORD = ssm_provider.get(PASSWORD_PARAM, decrypt=True)
-ANTHROPIC_API_KEY = ssm_provider.get(ANTHROPIC_API_KEY_PARAM, decrypt=True)
-posts_table = boto3.resource("dynamodb", region_name=REGION).Table(
-    os.environ["PostsTableName"]
-)
-recency_threshold = int(os.environ["PostRecencyThreshold"])
-logger = Logger()
-client = Client()
-client.login(USERNAME, APP_PASSWORD)
-metrics = Metrics(namespace="SkeetBotMetrics")
-# These will be initialized in the lambda handler to prevent accumulation across invocations
-anthropic_counter = None
-items = None
+def secret(variable, default):
+    return ssm().get(os.getenv(variable, default), decrypt=True)
 
 
-# Check if the given time is within the specified number of minutes from now
-def within(t: time.struct_time, minutes: int) -> bool:
-    return abs(time.mktime(time.gmtime()) - time.mktime(t)) <= (minutes * 60)
+class LoginError(Exception):
+    """Stop the batch when the bot cannot establish a Bluesky session."""
 
 
-if cloudsplain_it:
-    import anthropic
+@cache
+def bluesky():
+    try:
+        client = Client(request=Request(timeout=8))
+        client.login(
+            secret("SKEETBOT_USERNAME_PARAM", "/skeetbot/SKEETBOT_USERNAME"),
+            secret("SKEETBOT_PASSWORD_PARAM", "/skeetbot/SKEETBOT_PASSWORD"),
+        )
+        return client
+    except exceptions.RateLimitExceededError:
+        raise
+    except Exception as error:  # noqa: BLE001 - never log a login response or a secret
+        raise LoginError(type(error).__name__) from None
 
-    ai_client = anthropic.Anthropic(
-        # defaults to os.environ.get("ANTHROPIC_API_KEY")
-        api_key=ANTHROPIC_API_KEY,
+
+@cache
+def model():
+    # Retry from the durable queue, preserving the Lambda's time budget.
+    return anthropic.Anthropic(
+        api_key=secret("ANTHROPIC_API_KEY_PARAM", "/skeetbot/ANTHROPIC_API_KEY"),
+        timeout=60,
+        max_retries=0,
     )
 
-    def cloudsplain(title, text, limit):
-        global anthropic_counter
-        if anthropic_counter is not None:
-            anthropic_counter += 1
-        return compose(ai_client, title, text, limit)
-
-
-# Circuit breaker: Track consecutive failures
-CIRCUIT_BREAKER_TABLE = os.environ.get('CircuitBreakerTableName', None)
-FAILURE_THRESHOLD = 5  # Number of consecutive failures before opening circuit
 
 def check_circuit_breaker():
-    """Check if circuit breaker is open"""
     if not CIRCUIT_BREAKER_TABLE:
-        return False  # No circuit breaker table configured
-
+        return False
     try:
-        breaker_table = boto3.resource("dynamodb", region_name=REGION).Table(CIRCUIT_BREAKER_TABLE)
-        response = breaker_table.get_item(Key={"id": "circuit_status"})
-        if "Item" in response:
-            status = response["Item"]
-            if status.get("is_open", False):
-                # Check if cooldown period has passed (5 minutes)
-                open_time = float(status.get("open_time", 0))
-                if time.time() - open_time < 300:  # 5 minutes
-                    logger.warning("Circuit breaker is OPEN - skipping execution")
-                    return True
-                else:
-                    # Reset circuit breaker
-                    breaker_table.delete_item(Key={"id": "circuit_status"})
-    except Exception as e:
-        logger.error(f"Error checking circuit breaker: {e}")
-
+        breaker = table(CIRCUIT_BREAKER_TABLE)
+        key = {"id": "circuit_status"}
+        status = breaker.get_item(Key=key).get("Item", {})
+        if status.get("is_open"):
+            if time.time() - float(status["open_time"]) < 300:
+                return True
+            breaker.delete_item(Key=key)
+    except Exception:
+        logger.exception("Could not check circuit breaker")
     return False
 
-def record_failure():
-    """Record a failure and potentially open the circuit breaker"""
+
+def update_circuit_breaker(high_usage):
     if not CIRCUIT_BREAKER_TABLE:
         return
-
     try:
-        breaker_table = boto3.resource("dynamodb", region_name=REGION).Table(CIRCUIT_BREAKER_TABLE)
-        response = breaker_table.update_item(
-            Key={"id": "failure_count"},
-            UpdateExpression="ADD failure_count :inc",
-            ExpressionAttributeValues={":inc": 1},
-            ReturnValues="ALL_NEW"
-        )
-
-        failure_count = response["Attributes"].get("failure_count", 0)
-        if failure_count >= FAILURE_THRESHOLD:
-            # Open the circuit breaker
-            breaker_table.put_item(
+        breaker = table(CIRCUIT_BREAKER_TABLE)
+        key = {"id": "failure_count"}
+        if high_usage:
+            response = breaker.update_item(
+                Key=key,
+                UpdateExpression="ADD failure_count :inc",
+                ExpressionAttributeValues={":inc": 1},
+                ReturnValues="ALL_NEW",
+            )
+            count = response["Attributes"]["failure_count"]
+            if count < 5:
+                return
+            breaker.put_item(
                 Item={
                     "id": "circuit_status",
                     "is_open": True,
-                    "open_time": time.time(),
-                    "reason": f"Opened after {failure_count} consecutive failures"
+                    "open_time": int(time.time()),
+                    "reason": f"Opened after {count} consecutive failures",
                 }
             )
-            logger.error(f"Circuit breaker OPENED after {failure_count} failures")
-            # Reset failure count
-            breaker_table.delete_item(Key={"id": "failure_count"})
-    except Exception as e:
-        logger.error(f"Error recording failure: {e}")
+            logger.error("Circuit breaker opened")
+        breaker.delete_item(Key=key)
+    except Exception:
+        logger.exception("Could not update circuit breaker")
 
-def reset_failure_count():
-    """Reset failure count on successful execution"""
-    if not CIRCUIT_BREAKER_TABLE:
-        return
 
-    try:
-        breaker_table = boto3.resource("dynamodb", region_name=REGION).Table(CIRCUIT_BREAKER_TABLE)
-        breaker_table.delete_item(Key={"id": "failure_count"})
-    except Exception as e:
-        logger.error(f"Error resetting failure count: {e}")
+def count(name, value=1):
+    metrics.add_metric(name=name, unit=MetricUnit.Count, value=value)
 
-# Lambda handler function
+
+def drain(posts, context):
+    requests = published = 0
+
+    def generate(title, text, limit):
+        nonlocal requests
+        if os.getenv("CLOUDSPLAIN_IT", "true").lower() == "false":
+            return fit(strip_tags(text), limit, 2998 - len(title.encode()))
+        ai = model()
+        requests += 1
+        return compose(ai, title, text, limit)
+
+    for key in due_items(posts):
+        # Leave room for generation, login, publication and the final queue write.
+        if context.get_remaining_time_in_millis() < 90000:
+            break
+        try:
+            with delivery_span(key) as span:
+                sent = deliver(posts, bluesky, key, generate)
+                span.set_attribute("delivery.published", sent)
+                published += int(sent)
+        except exceptions.RateLimitExceededError:
+            logger.warning("Bluesky rate limited delivery, pending posts will retry")
+            break
+        except Exception as error:  # noqa: BLE001 - isolate failures per queue row
+            count("FailedPosts")
+            logger.error(
+                "Delivery failed", announcement_key=key, error_type=type(error).__name__
+            )
+            if isinstance(
+                error,
+                (
+                    LoginError,
+                    exceptions.UnauthorizedError,
+                    exceptions.TokenRefreshError,
+                ),
+            ):
+                bluesky.cache_clear()
+                break
+            if isinstance(error, anthropic.AuthenticationError):
+                model.cache_clear()
+                break
+
+    count("AnthropicRequests", requests)
+    count("ItemsProcessed", published)
+    if requests > 10:
+        count("HighAPIUsage")
+        logger.warning("High API usage", requests=requests)
+    update_circuit_breaker(requests > 10)
+
+
 @metrics.log_metrics()
 @logger.inject_lambda_context
 def lambda_handler(event, context):
-    global anthropic_counter, items
-
-    # A paused worker must still report aging deliveries.
-    record_pending_age(posts_table, metrics, logger)
+    posts = table(os.environ["PostsTableName"])
+    record_pending_age(posts, metrics, logger)
     if check_circuit_breaker():
-        metrics.add_metric(
-            name="CircuitBreakerOpen", unit=MetricUnit.Count, value=1
-        )
+        count("CircuitBreakerOpen")
         return {"statusCode": 200, "body": "Circuit breaker is open"}
 
-    # Initialize counters for each invocation
-    anthropic_counter = 0
-    items = 0
-
-    start_time = time.time()
-    logger.info(f"Lambda started at {start_time} - Fetching RSS feed from {RSS_FEED_URL}")
-    feed = feedparser.parse(RSS_FEED_URL)
-    logger.info(f"RSS feed parsed - Found {len(feed.entries)} entries")
-
-    for entry in feed.entries:
-        required = ("published_parsed", "title", "link", "guid", "description")
-        if not all(getattr(entry, field, None) for field in required):
-            logger.warning("Ignoring RSS entry missing required announcement fields")
-            continue
-        if within(entry.published_parsed, minutes=recency_threshold):
-            enqueue(posts_table, entry)
-
-    generate = cloudsplain if cloudsplain_it else lambda title, text, limit: fit(
-        strip_tags(text), limit, 2998 - len(title.encode())
-    )
-    for key in due_items(posts_table):
-        if context.get_remaining_time_in_millis() < 20000:
-            break
-        try:
-            if deliver(posts_table, client, key, generate):
-                items += 1
-        except exceptions.RateLimitExceededError:
-            logger.warning("Bluesky rate limited delivery; pending posts will retry")
-            break
-        except Exception:
-            metrics.add_metric(name="FailedPosts", unit=MetricUnit.Count, value=1)
-            logger.exception(f"Delivery failed for {key}; retry after the lease expires")
-    elapsed_time = time.time() - start_time
-    logger.info(f"Lambda completed in {elapsed_time:.2f}s - Anthropic calls: {anthropic_counter}, Items processed: {items}")
-    metrics.add_metric(
-        name="AnthropicRequests", unit=MetricUnit.Count, value=anthropic_counter
-    )
-    metrics.add_metric(name="ItemsProcessed", unit=MetricUnit.Count, value=items)
-
-    # Alert if we're making too many API calls
-    if anthropic_counter > 10:
-        logger.warning(f"High API usage detected: {anthropic_counter} calls in single run")
-        metrics.add_metric(
-            name="HighAPIUsage", unit=MetricUnit.Count, value=1
+    try:
+        poller.poll(
+            posts,
+            os.getenv("RSS_FEED_URL", DEFAULT_URL),
+            int(os.environ["PostRecencyThreshold"]),
+            logger,
         )
-        record_failure()  # Record this as a failure
-    else:
-        reset_failure_count()  # Reset on successful execution
+    except FeedError:
+        # Keep the Lambda error alarm meaningful even when saved work succeeds.
+        drain(posts, context)
+        raise
+    drain(posts, context)

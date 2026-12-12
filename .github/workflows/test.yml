@@ -12,3 +12,11 @@ jobs:
         env:
           PYTHONPATH: bot
         run: uv run --no-project --python 3.14 --with-requirements bot/requirements.txt --with 'moto[dynamodb]' -- python -m unittest discover -s tests
+      - name: Check Python style
+        run: |
+          uvx ruff==0.17.7 check bot scripts tests
+          uvx ruff==0.17.7 format --check bot scripts tests
+      - name: Validate the Lambda template
+        env:
+          SAM_CLI_TELEMETRY: '0'
+        run: uvx --python 3.13 --from aws-sam-cli==1.175.0 sam validate --lint --region us-west-2
