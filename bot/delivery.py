@@ -184,11 +184,13 @@ def deliver(table, client, key, generate):
         if item is not None:
             attempts = int(item["attempts"])
             delay = min(21600, 240 * 2 ** min(attempts - 1, 7))
-            if (
-                isinstance(failure, exceptions.RateLimitExceededError)
-                and failure.retry_after
-            ):
-                delay = max(delay, int(failure.retry_after) + 1)
+            retry_at = int(time.time()) + delay
+            if isinstance(failure, exceptions.RateLimitExceededError):
+                retry_after = failure.retry_after
+                if retry_after is not None:
+                    retry_at = max(retry_at, int(time.time() + retry_after) + 1)
+                elif (reset_at := failure.reset_at) is not None:
+                    retry_at = max(retry_at, int(reset_at.timestamp()) + 1)
             try:
                 table.update_item(
                     **key_args,
@@ -197,7 +199,7 @@ def deliver(table, client, key, generate):
                     ExpressionAttributeNames={"#due": "due"},
                     ExpressionAttributeValues={
                         ":token": token,
-                        ":retry": int(time.time()) + delay,
+                        ":retry": retry_at,
                     },
                 )
             except ClientError as error:

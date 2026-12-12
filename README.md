@@ -88,6 +88,8 @@ PYTHONPATH=bot uv run --no-project --python 3.14 --with-requirements bot/require
 
 The delivery model in `tests/model` covers two workers, lease takeover, and a lost reply. Run `everystate -config tests/model/Delivery.cfg tests/model/Delivery.tla`. Setting `Stable = FALSE` demonstrates the duplicate record created by the legacy send path.
 
+For rate-limit responses, the worker honors `Retry-After`, falling back to `ratelimit-reset` when no usable retry delay is supplied. It keeps a longer exponential backoff when needed. Run `everystate -config tests/model/RateLimit.cfg tests/model/RateLimit.tla` to check the retry deadline choices with bounded integer times and scaled backoffs. Setting `RespectReset = FALSE` demonstrates the early retry caused by ignoring the reset header. This model assumes a monotonic clock and does not cover clock skew, HTTP parsing, or competing workers; SDK-backed tests cover header parsing and saved-draft recovery.
+
 ## Troubleshooting
 * Check CloudWatch Logs for execution details
 * Verify SSM parameters are correctly set
