@@ -25,8 +25,11 @@ certifi==2026.11.20
     # via
     #   httpcore
     #   httpx
+    #   requests
 cffi==2.1.1
     # via cryptography
+charset-normalizer==3.5.3
+    # via requests
 click==8.5.1
     # via
     #   atproto
@@ -41,6 +44,8 @@ feedparser==6.0.14
     # via -r bot/requirements.in
 feedparser-sgmllib==2.1.0
     # via feedparser
+googleapis-common-protos==1.76.0
+    # via opentelemetry-exporter-otlp-proto-http
 h11==0.16.0
     # via
     #   httpcore
@@ -52,7 +57,9 @@ httpcore==1.0.9
 httpcore2==2.17.0
     # via httpx2
 httpx==0.28.1
-    # via atproto
+    # via
+    #   -r bot/requirements.in
+    #   atproto
 httpx2==2.17.0
     # via anthropic
 idna==3.20
@@ -60,6 +67,7 @@ idna==3.20
     #   anyio
     #   httpx
     #   httpx2
+    #   requests
 jiter==0.19.0
     # via anthropic
 jmespath==1.1.0
@@ -69,8 +77,37 @@ jmespath==1.1.0
     #   botocore
 libipld==3.5.0
     # via atproto
-opentelemetry-api==1.45.2
-    # via anthropic
+opentelemetry-api==1.46.1
+    # via
+    #   -r bot/requirements.in
+    #   anthropic
+    #   opentelemetry-exporter-http-transport
+    #   opentelemetry-exporter-otlp-proto-http
+    #   opentelemetry-sdk
+    #   opentelemetry-semantic-conventions
+opentelemetry-exporter-http-transport==0.67b1
+    # via opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-common==0.67b1
+    # via opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-proto-common==1.46.1
+    # via opentelemetry-exporter-otlp-proto-http
+opentelemetry-exporter-otlp-proto-http==1.46.1
+    # via -r bot/requirements.in
+opentelemetry-proto==1.46.1
+    # via
+    #   opentelemetry-exporter-otlp-proto-common
+    #   opentelemetry-exporter-otlp-proto-http
+opentelemetry-sdk==1.46.1
+    # via
+    #   -r bot/requirements.in
+    #   opentelemetry-exporter-otlp-common
+    #   opentelemetry-exporter-otlp-proto-http
+opentelemetry-semantic-conventions==0.67b1
+    # via opentelemetry-sdk
+protobuf==7.37.0
+    # via
+    #   googleapis-common-protos
+    #   opentelemetry-proto
 pycparser==3.12
     # via cffi
 pydantic==2.14.4
@@ -83,6 +120,10 @@ python-dateutil==2.9.0.post0
     # via botocore
 regex==2026.12.10
     # via -r bot/requirements.in
+requests==2.34.2
+    # via
+    #   opentelemetry-exporter-http-transport
+    #   opentelemetry-exporter-otlp-proto-http
 s3transfer==0.19.3
     # via boto3
 six==1.17.0
@@ -109,13 +150,18 @@ typing-extensions==4.16.0
     #   aws-lambda-powertools
     #   beautifulsoup4
     #   opentelemetry-api
+    #   opentelemetry-exporter-otlp-proto-http
+    #   opentelemetry-sdk
+    #   opentelemetry-semantic-conventions
     #   pydantic
     #   pydantic-core
     #   typing-inspection
 typing-inspection==0.4.5
     # via pydantic
 urllib3==2.8.0
-    # via botocore
+    # via
+    #   botocore
+    #   requests
 webencodings==0.6.1
     # via html5lib
 websockets==17.4

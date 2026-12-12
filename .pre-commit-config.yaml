@@ -1,0 +1,14 @@
+files: ^(bot|scripts|tests)/
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: Ruff lint
+        language: system
+        entry: uvx ruff==0.17.7 check
+        types: [python]
+      - id: ruff-format
+        name: Ruff format
+        language: system
+        entry: uvx ruff==0.17.7 format --check
+        types: [python]

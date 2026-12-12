@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock, patch
 
 import boto3
@@ -34,7 +34,7 @@ class QueueHealthTests(unittest.TestCase):
         )
         self.metrics = Mock()
         self.logger = Mock()
-        self.now = datetime.now(timezone.utc)
+        self.now = datetime.now(UTC)
 
     def write(self, key, minutes_old, **attributes):
         self.table.put_item(

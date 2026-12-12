@@ -117,15 +117,21 @@ def publish(client, item, draft):
     posts = client.app.bsky.feed.post
     try:
         return posts.create(client.me.did, record, rkey=item["rkey"]).uri
-    except exceptions.BadRequestError:
-        # createRecord also returns 400 if a previous attempt succeeded and lost its reply.
+    except (exceptions.BadRequestError, exceptions.RequestException) as failure:
+        if not isinstance(failure, exceptions.BadRequestError) and (
+            failure.response is None or failure.response.status_code < 500
+        ):
+            raise
+        # An existing key can return 400 or 500 after a successful send lost its reply.
         existing = posts.get(client.me.did, item["rkey"])
         if models.get_model_as_dict(existing.value) != models.get_model_as_dict(record):
-            raise ValueError("Record key already contains a different post")
+            raise ValueError(
+                "Record key already contains a different post"
+            ) from failure
         return existing.uri
 
 
-def deliver(table, client, key, generate):
+def deliver(table, get_client, key, generate):
     token = secrets.token_hex(16)
     now = int(time.time())
     key_args = {"Key": {"guid": key}}
@@ -163,7 +169,7 @@ def deliver(table, client, key, generate):
                 ExpressionAttributeNames={"#draft": "draft"},
                 ExpressionAttributeValues={":token": token, ":draft": draft},
             )
-        uri = publish(client, item, draft)
+        uri = publish(get_client(), item, draft)
         table.update_item(
             **key_args,
             ConditionExpression="claim_token = :token",

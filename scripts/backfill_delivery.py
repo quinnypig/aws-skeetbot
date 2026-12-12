@@ -4,9 +4,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 
 import boto3
-from botocore.exceptions import ClientError
-
 from bot.delivery import announcement_key, condition_failed
+from botocore.exceptions import ClientError
 
 
 def backfill(client, table, apply):
