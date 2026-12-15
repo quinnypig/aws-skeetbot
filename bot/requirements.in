@@ -1,4 +1,4 @@
-anthropic==2.20.0
+anthropic==2.21.0
 atproto==0.0.75
 aws-lambda-powertools==3.42.0
 boto3==1.44.16
