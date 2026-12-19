@@ -4,7 +4,7 @@ aws-lambda-powertools==3.42.1
 boto3==1.44.16
 feedparser==6.0.14
 httpx==0.28.1
-opentelemetry-api==1.46.1
+opentelemetry-api==1.46.2
 opentelemetry-exporter-otlp-proto-http==1.46.1
 opentelemetry-sdk==1.46.1
 regex==2026.12.19
