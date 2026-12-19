@@ -17,7 +17,7 @@ beautifulsoup4==4.15.0
     # via strip-tags
 boto3==1.44.16
     # via -r bot/requirements.in
-botocore==1.44.16
+botocore==1.44.23
     # via
     #   boto3
     #   s3transfer
@@ -54,15 +54,15 @@ html5lib==1.1
     # via strip-tags
 httpcore==1.0.9
     # via httpx
-httpcore2==2.17.0
+httpcore2==2.18.1
     # via httpx2
 httpx==0.28.1
     # via
     #   -r bot/requirements.in
     #   atproto
-httpx2==2.17.0
+httpx2==2.18.1
     # via anthropic
-idna==3.20
+idna==3.22
     # via
     #   anyio
     #   httpx
@@ -132,7 +132,7 @@ six==1.17.0
     #   python-dateutil
 sniffio==1.3.1
     # via anthropic
-soupsieve==4.1.3
+soupsieve==4.1.4
     # via beautifulsoup4
 strip-tags==0.6
     # via -r bot/requirements.in
