@@ -1,5 +1,5 @@
 anthropic==2.25.0
-atproto==0.0.75
+atproto==0.0.76
 aws-lambda-powertools==3.42.2
 boto3==1.44.16
 feedparser==6.0.14
